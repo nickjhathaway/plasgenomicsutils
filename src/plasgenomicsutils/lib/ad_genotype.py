@@ -16,6 +16,12 @@ from __future__ import annotations
 import numpy as np
 
 
+def _thresholds(het_min_af, n_alleles: int):
+    """One het threshold per allele, from a single value or one given per allele."""
+    th = np.asarray(het_min_af, dtype=float)
+    return np.full(n_alleles, float(th)) if th.ndim == 0 else th
+
+
 def regenotype_from_ad(ad_counts, het_min_af: float = 0.2, called_alleles=None):
     """Re-call a genotype from per-allele AD counts.
 
@@ -26,6 +32,10 @@ def regenotype_from_ad(ad_counts, het_min_af: float = 0.2, called_alleles=None):
       * only one allele supported  -> homozygous for it
       * minor-allele AF < het_min_af -> homozygous for the major allele
       * otherwise                  -> heterozygous for the top two alleles
+
+    ``het_min_af`` is one threshold, or one per allele. Given per allele, a het has to clear
+    the stricter of its two alleles' thresholds, and the minor allele is the deepest one
+    that does -- so an allele held to a high bar cannot hide a shallower one that passes.
 
     ``called_alleles`` restricts the candidates to the allele indices the caller
     already used for this sample. This only narrows an existing call (a hom-ref
@@ -60,11 +70,12 @@ def regenotype_from_ad(ad_counts, het_min_af: float = 0.2, called_alleles=None):
     if len(ranked) < 2 or ranked[1][1] == 0:
         return (top_idx, top_idx)
 
-    second_idx, second_count = ranked[1]
-    if second_count / total < het_min_af:
-        return (top_idx, top_idx)
-    a, b = sorted([top_idx, second_idx])
-    return (a, b)
+    th = _thresholds(het_min_af, len(ad_counts))
+    for idx, count in ranked[1:]:
+        if count > 0 and count / total >= max(th[idx], th[top_idx]):
+            a, b = sorted([top_idx, idx])
+            return (a, b)
+    return (top_idx, top_idx)
 
 
 def regenotype_matrix(ad, het_min_af: float = 0.2):
@@ -73,25 +84,23 @@ def regenotype_matrix(ad, het_min_af: float = 0.2):
     Returns ``(gt_a, gt_b)`` int arrays of allele indices, with ``-1, -1`` for
     samples with no supporting reads. Reproduces the scalar rule exactly, including
     its tie-breaking (rank by depth; ties by ascending allele index via a stable
-    sort). Only the default path — pass ``called_alleles`` sample-by-sample to
+    sort). ``het_min_af`` may also be an (n_samples, n_alleles) array, a threshold for each
+    sample's own allele. Only the default path — pass ``called_alleles`` sample-by-sample to
     :func:`regenotype_from_ad` for the restrict-to-called-alleles behavior.
     """
     ad = np.asarray(ad, dtype=float)
     m, k = ad.shape
     total = ad.sum(axis=1)
-    order = np.argsort(-ad, axis=1, kind="stable")  # ties -> ascending index
     rows = np.arange(m)
-    top = order[:, 0]
-    if k >= 2:
-        second = order[:, 1]
-        second_count = ad[rows, second]
-    else:
-        second = top.copy()
-        second_count = np.zeros(m)
+    top = np.argmax(ad, axis=1)                     # ties -> ascending index
+    th = np.broadcast_to(_thresholds(het_min_af, k), (m, k))
+    # the minor allele is the deepest of those clearing the threshold alongside the major
     with np.errstate(invalid="ignore", divide="ignore"):
-        minor_af = np.where(total > 0, second_count / total, 0.0)
-    only_one = (k < 2) | (second_count == 0)
-    het = (~only_one) & (minor_af >= het_min_af)
+        freq = np.where(total[:, None] > 0, ad / total[:, None], 0.0)
+    ok = (ad > 0) & (freq >= np.maximum(th, th[rows, top][:, None]))
+    ok[rows, top] = False
+    second = np.argmax(np.where(ok, ad, -1.0), axis=1)
+    het = ok.any(axis=1)
     gt_a = np.where(het, np.minimum(top, second), top)
     gt_b = np.where(het, np.maximum(top, second), top)
     missing = total == 0

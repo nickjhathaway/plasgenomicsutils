@@ -12,8 +12,16 @@ and must be excluded, plus concrete rules to detect and drop them.
 
 A subset of positions produce a "variant" whose alt reads are **almost entirely on one strand**
 (e.g. ~45% VAF on the reverse strand, ~0% on the forward strand, pooling to ~0.25–0.33 overall).
-These are **not real alleles** — they are Illumina **sequence-specific errors (SSE)** driven by
-local sequence context (GC islands, G-homopolymers, GGC motifs; Nakamura et al. 2011, *NAR* 39:e90).
+These are **not real alleles** — they are Illumina **sequence-specific errors (SSE)**, a
+dephasing failure whose canonical triggers are GC islands, G-homopolymers and GGC motifs
+(Nakamura et al. 2011, *NAR* 39:e90).
+
+> **Measured correction (2026-10-16).** A scan of 1,455 targets across 250 samples found that the
+> *motif* part of that description does **not** generalise and must not be used as a detector:
+> only 13 of 175 confirmed artifact sites had a G/C run within 5 bp, versus 50 of 821 real
+> variants. Forward-strand artifacts were nearly as common as reverse (76 vs 99). What does
+> generalise is strand restriction plus a **strand-wide base-quality collapse**. See
+> `investigations/sse_strand_bias_kmer_correction/`.
 
 They are dangerous for CN-from-VAF specifically because a strand-biased artifact lands at
 **exactly the fractional VAF (0.25, 0.33) that a real 4-copy or 3-copy locus would show**, so it
@@ -31,11 +39,22 @@ reads). An artifact is **strand-restricted**. Compute per-strand VAF and drop th
   cause lagging-strand **dephasing** during sequencing-by-synthesis. The cluster loses phase
   synchrony, producing miscalled bases with **low base quality**. Because the trigger is a
   physical structure encountered in one synthesis direction, the error is **strand-specific**.
-- **In the AT-rich *P. falciparum* genome (~81% AT, ~19% GC), GC islands and G-runs are rare and
-  stand out**, so SSE concentrates at a small number of predictable, reproducible positions.
+- **Position reproducibility is per sequencing run, not universal.** Within one run an affected
+  position recurs across samples that cover it in the same orientation. Across data sets it does
+  not: of five positions confirmed in an IMMERSE sWGA batch, four were absent from 119 pfdata BAMs
+  (Pf3k public, lab and culture strains, other sWGA), and the fifth appeared only in sWGA
+  libraries at a third of the frequency. **Do not carry a position blacklist between runs; rerun
+  the detection per batch.** The mechanism itself is present in every library type examined.
 - **Signature at the read level:**
-  - alt reads almost exclusively on **one strand** (usually reverse),
-  - **low base quality** on the alt base (often median BQ < 15),
+  - alt reads almost exclusively on **one strand** — *either* strand; in the 1,455-target scan
+    76 sites were forward-only and 99 reverse-only, and which it is tracks the gene's orientation,
+    so it is a property of the read sequence rather than of the reference strand,
+  - **low base quality** on the alt base (median BQ ~10; 173 of 175 sites below Q20, versus 5 of
+    821 real variants) — the single strongest discriminator,
+  - **a strand-wide quality collapse**: at 162 of 175 sites the *reference*-matching reads on the
+    affected strand are ~14 Phred lower than on the other strand. Prefer this over the alt base's
+    own quality: one confirmed artifact (Pf3D7_12_v3:952354) has alt BQ 19, higher than the
+    reference reads beside it, and is missed by an alt-quality rule but caught by the collapse,
   - all three non-reference bases may appear on that strand (A dominant, C/T minor) — i.e. the
     reads are *garbage-called*, not carrying a specific chemical lesion,
   - alt base spread across sequencing cycles (position-anchored, not a single cycle),
@@ -172,20 +191,19 @@ If you want the alt-read median BQ (strongest single corroborator), do a pileup 
 reads whose base at POS equals the alt, collect `read.query_qualities[query_position]` and take
 the median. Low median (< ~15) alongside strand skew is essentially diagnostic of SSE.
 
-### 6c. Proactive reference-context pre-flagging (optional but cheap)
+### 6c. Reference-context pre-flagging — tested and **not recommended**
 
-Because SSE is sequence-driven, you can flag risky positions *before* looking at reads by scanning
-the reference across the target region for Nakamura triggers, which are rare in Pf and therefore
-specific:
+An earlier version of this page suggested flagging risky positions in advance by scanning the
+reference for Nakamura triggers (G/C homopolymer runs ≥ 3, GGC/GCC motifs, local GC spikes). That
+was measured on 1,455 targets across 250 samples and **does not work**: only **13 of 175**
+confirmed artifact sites had a G/C run within 5 bp, while **50 of 821** strand-balanced real
+variants did — so the rule both misses most artifacts and preferentially flags real variants. The
+observed contexts are instead pyrimidine-rich runs downstream of a C, and in read orientation the
+erroneous base is a C at 125 of 175 sites.
 
-- **G/C homopolymer runs ≥ 3** (e.g. `GGGG`, `CCCC`),
-- **GGC / GCC motifs**,
-- **local GC content spikes** (e.g. a ≥ 20 bp window whose GC% is far above the ~19% genome-wide
-  background — a "GC island").
-
-Positions within a few bp of these, showing strand-restricted low-BQ alts, are almost certainly
-SSE. This lets you build the BED blacklist deterministically rather than discovering artifacts one
-at a time.
+Use the read evidence in §4 and §6a instead, with base quality (§6b) as the corroborator. If you
+want a cheap prior, the per-batch detection in `plasgenomicsutils strand_bias_scan` is both
+cheaper and far more specific than any motif scan.
 
 ---
 
@@ -223,9 +241,8 @@ soft-clip 0%, SA-tag 0% (not a chimera)
 - **Low coverage ≠ strand bias.** Do not flag a site merely because one strand is shallow;
   require the minor strand to have enough depth to have *detected* the alt (the `min_minor_depth`
   guard). Genuine low-coverage strands are a coverage problem, not an SSE artifact.
-- **Don't over-filter homopolymer-adjacent real variants.** Some true variants sit near G-runs;
-  the strand + BQ evidence (not context alone) is what justifies exclusion. Context pre-flagging is
-  a prioritization aid, not a standalone reason to drop.
+- **Never use sequence context as a reason to drop.** Real variants sit near G-runs more often
+  than artifacts do (§6c), so only the strand + base-quality evidence justifies exclusion.
 - **CN from VAF should be an aggregate.** Use the surviving strand-balanced, high-BQ het sites
   across the gene; a robust summary (e.g. median VAF of clean sites) is far safer than any single
   locus.

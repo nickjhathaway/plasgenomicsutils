@@ -627,9 +627,45 @@ than the three bases; use `codon_positions` if you want exactly the coding bases
 `filter_ad_regenotype` judges depth by `AD`/`ADS` (not `DP`), zeros sub-threshold
 allele depths per sample, recomputes `ADS`, and re-genotypes conservatively: alleles
 are ranked by depth and a heterozygote is called only when the minor allele's
-within-sample frequency is ≥ `--het-min-af` (default 0.2). This preserves the
+within-sample frequency is ≥ `--het-min-af` (default 0.1). This preserves the
 mixed-infection signal Fws/COI analyses depend on. `--restrict-to-called-alleles`
 narrows the caller's existing genotypes instead of re-deriving from AD.
+
+The default was 0.2 up to v0.4.0. That is too strict where a real minor allele sits in the
+10-20% range at good depth, which a duplicated gene whose copies differ can do as easily as a
+mixed infection: a *pfcrt* duplication carrier with `AD=548,118` (17.7%) came out `0/0`. Pass
+`--het-min-af 0.2` to go back to the older threshold.
+
+**Indels and `*`.** A heterozygote naming an indel or the spanning deletion `*` needs
+`--het-min-af-indel` instead (default 0.2, where it always was). A low-level indel in a handful
+of samples is a common sWGA artifact, and one surviving call of it makes
+`biallelic_snp_filter --snps-only` drop the record, so calling indels as readily as SNPs would
+throw out loci that are sound in everyone else.
+
+**Read tiers.** One frequency cutoff treats 2 reads in 20 like 100 in 1000. `--het-tiers` (off by
+default) replaces `--het-min-af` for SNP heterozygotes with a list of `MIN_AF:MIN_READS` pairs,
+where a lower frequency has to bring more reads and meeting any one pair is enough:
+
+```bash
+plasgenomicsutils filter_ad_regenotype --input-vcf in.bcf --output-vcf out.bcf \
+  --het-tiers 0.2:2,0.1:5,0.05:20
+```
+
+In a pipeline config the same thing is a list of pairs:
+
+```json
+{"name": "filter_ad_regenotype", "params": {"het_tiers": [[0.2, 2], [0.1, 5], [0.05, 20]]}}
+```
+
+Reads are counted on the minor allele after AD cleaning, so no tier can sit below `--min-freq`.
+A count this high at a low frequency needs a deep site, and a site far deeper than the rest of
+its sample can be uneven sWGA or a collapsed paralog, so look at where the added calls fall
+before relying on them. Indels and `*` still go by `--het-min-af-indel`.
+
+**Samples with no AD.** A sample whose `AD`/`ADS` is missing keeps its genotype as called, and
+every other sample in the record is re-genotyped. Up to v0.4.0 one such sample passed the whole
+record through untouched, so a joint callset kept the caller's own genotypes at those sites
+whatever the thresholds, and at more of them the more samples it had.
 
 **Ploidy.** The default keeps the conventional diploid coding used for *Plasmodium*
 (`0/1` = mixed infection). `--ploidy {1,2}` sets it explicitly and is validated against
