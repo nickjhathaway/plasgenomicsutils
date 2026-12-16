@@ -182,8 +182,11 @@ to `--bed` (or the config `params.bed`) to use your own.
 
 `filter_ad_regenotype` and `harmonize_bcf` re-genotype haploid calls
 conservatively: alleles are ranked by depth and a heterozygote is called only
-when the minor allele's within-sample frequency is ≥ `--het-min-af` (default
-0.2), otherwise the sample is homozygous for the major allele.
+when the minor allele's within-sample frequency is ≥ `--het-min-af` (default 0.1
+for `filter_ad_regenotype`, 0.2 for `harmonize_bcf`), otherwise the sample is
+homozygous for the major allele. `filter_ad_regenotype` holds a heterozygote naming
+an indel or `*` to `--het-min-af-indel` (default 0.2), so a low-level indel in a few
+samples does not cost a good SNP locus.
 
 By default the genotype is re-derived from the cleaned AD alone, because a
 callset's `GT` can disagree with its own read counts and likelihoods. A case seen
