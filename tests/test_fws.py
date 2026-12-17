@@ -462,14 +462,12 @@ def test_vcf_sites_are_keyed_chrom_pos_for_frequencies(tmp_path):
     assert f[samples.index("mix_alt1_alt2")] == pytest.approx(1 - 0.5 / 0.5)
 
 
-# --- k-allele sites and the MAF grid ---------------------------------------------------
+# --- k-allele sites and the bins -------------------------------------------------------
 #
-# moimix's grid is ten bins over [0, 0.5], which is the whole range of a biallelic minor-
-# allele fraction. A site with k alleles has `1 - max(p)` up to 1 - 1/k, and used to fall
-# off the top: the regression estimator gave every such site one shared overflow bin, the
-# ratio estimator clipped them into the 0.45-0.5 bin beside biallelic sites of half their
-# heterozygosity. The grid now extends upward in the same width -- and the biallelic part of
-# it does not move.
+# Bins are on population heterozygosity, on a scale that is the MAF at a biallelic site, so
+# moimix's ten bins over [0, 0.5] hold for those unchanged. Sites above 0.5, which only a
+# k-allele site can reach, get further bins -- unless there are too few of them to carry a
+# bin's full weight in the regression.
 
 
 def _with_k_allele_sites(n_multi=40, seed=3):
@@ -508,3 +506,61 @@ def test_k_allele_sites_get_bins_of_their_own_rather_than_the_top_biallelic_one(
     # 40 k-allele sites in 340 cannot swing a monoclonal-vs-polyclonal reading; the
     # correlation across samples has to stay near one
     assert np.corrcoef(f_bi, f_all)[0, 1] > 0.9
+
+
+def _key(*freqs):
+    from plasgenomicsutils.lib.fws import _bin_key
+    p = np.asarray(freqs, dtype=float)
+    return float(_bin_key(np.array([1 - (p * p).sum()]), np.array([1 - p.max()]),
+                          np.array([(p > 0).sum()]))[0])
+
+
+def test_the_bin_key_is_maf_at_a_biallelic_site_and_heterozygosity_order_beyond():
+    for maf in (0.05, 0.15, 0.3, 0.35, 0.45, 0.5):      # on the bin edges, so exactly
+        p = np.array([1 - maf, maf])
+        assert _key(*p) == 1 - p.max()
+    # a triallelic site lands where a biallelic site of the same heterozygosity does
+    k = _key(0.8, 0.1, 0.1)
+    assert 2 * k * (1 - k) == pytest.approx(1 - (0.64 + 0.01 + 0.01))
+    # no biallelic equivalent above 0.5: the heterozygosity itself, not 1 - max(p) = 0.45
+    assert _key(0.55, 0.25, 0.20) == pytest.approx(0.595)
+    # and no step where the two halves meet
+    assert _key(2 / 3, 1 / 6, 1 / 6) == pytest.approx(0.5, abs=1e-6)
+
+
+def test_bins_above_half_are_merged_down_only_when_sparse():
+    from plasgenomicsutils.lib.fws import _assign_bins
+    key = np.r_[np.full(960, 0.02), np.full(20, 0.47), np.full(15, 0.52), np.full(4, 0.62), 0.71]
+    ok = np.ones(key.size, dtype=bool)
+    # 0.71 and 0.62 are under 1% even together, so they end up in the 0.5-0.55 bin, which holds
+    assert np.bincount(_assign_bins(key, ok, 10, 0.01)).tolist() == [960] + [0] * 8 + [20, 20]
+    # at 5% nothing above 0.5 stands; the equally sparse 0.45-0.5 bin is moimix's and stays
+    assert np.bincount(_assign_bins(key, ok, 10, 0.05)).tolist() == [960] + [0] * 8 + [40]
+    assert np.bincount(_assign_bins(key, ok, 10, 0)).tolist() == \
+        [960] + [0] * 8 + [20, 15, 0, 4, 0, 1]
+
+
+def test_a_few_sites_above_half_cannot_swing_fws():
+    # one monoclonal sample in a cohort, mixed at the only site whose heterozygosity is above 0.5
+    rng = np.random.default_rng(4)
+    n_samples, recs = 20, []
+    for p in rng.uniform(0.02, 0.5, 2000):
+        alt = np.where(rng.random(n_samples) < p, 40.0, 0.0)
+        recs.append(np.stack([40.0 - alt, alt], axis=1))
+    odd = np.zeros((n_samples, 4))
+    odd[np.arange(n_samples), np.arange(n_samples) % 4] = 40.0
+    odd[0] = 10.0
+    with_it = AlleleDepths.from_records(recs + [odd], n_samples)
+    for est in ("regression", "ratio"):
+        assert compute_fws(with_it, estimator=est)[0][0] > 0.99
+        # the guard is doing the work: give that site its own bin and the sample fails 0.95
+        assert compute_fws(with_it, estimator=est, min_bin_frac=0)[0][0] < 0.9
+
+
+def test_a_panel_of_k_allele_loci_keeps_its_bins():
+    # microhaplotypes: most loci above 0.5, so those bins are the panel, not outliers in it
+    rng = np.random.default_rng(5)
+    recs = [rng.dirichlet(np.ones(k)) * 4000 * np.ones((6, 1))
+            for k in rng.integers(2, 12, size=80)]
+    d = AlleleDepths.from_records(recs, 6)
+    assert np.array_equal(compute_fws(d)[0], compute_fws(d, min_bin_frac=0)[0])

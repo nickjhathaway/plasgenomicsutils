@@ -43,7 +43,9 @@ design. See [Fws](fws.md#multiallelic-sites).
 
 At biallelic sites the generalised quantities are computed the way moimix computes them
 (`1 − (p² + q²)`; minor-allele fraction as a ratio of read counts, matching
-`min(coverage / sum(coverage))`), so the biallelic path is unchanged.
+`min(coverage / sum(coverage))`), so the biallelic path is unchanged. The one exception is a
+biallelic site whose pooled MAF is exactly 0.5: moimix's `findInterval` gives those a bin of
+their own, and here that bin is merged into the 0.45–0.5 one if it holds under 1% of sites.
 
 ## Estimator choice (important)
 

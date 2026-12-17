@@ -34,7 +34,7 @@ bin.
 
 - `--estimator regression` (default) reproduces `moimix::getFws`: `Fws = 1 − β`, the
   slope of a through-origin regression of per-sample on population heterozygosity across
-  10 MAF bins. Validated against moimix on public pf7 data — see
+  10 heterozygosity bins. Validated against moimix on public pf7 data — see
   [Fws reconciliation](fws_moimix_reconciliation.md).
 - `--estimator ratio` is a simpler summed-binned-mean estimator
   (`1 − Σ mean(Hw)/Σ mean(Hs)`).
@@ -45,11 +45,23 @@ values. moimix parity uses the defaults (`--min-depth 0 --min-alt-samples 0`).
 ## Multiallelic sites
 
 Heterozygosity is computed over **every allele** at a site, `1 − Σ p²`, both within a
-sample and in the population, and sites are binned on the population minor-allele
-fraction (the share of reads not on the major allele). At a biallelic site this is exactly
-`2p(1−p)` and `min(p, 1−p)`, i.e. moimix; at a triallelic site it is the same quantity
-written for three alleles, so a sample carrying two *different* non-reference alleles is
-seen as mixed.
+sample and in the population. At a biallelic site this is exactly `2p(1−p)`, i.e. moimix;
+at a triallelic site it is the same quantity written for three alleles, so a sample
+carrying two *different* non-reference alleles is seen as mixed.
+
+Sites are binned on that population heterozygosity. The bin edges are moimix's ten equal
+minor-allele-fraction (MAF) bins, so a biallelic site goes in the bin its MAF always put it
+in, and a site with more alleles joins the biallelic sites of the same heterozygosity. MAF
+itself would put it too low: frequencies 0.55 / 0.25 / 0.20 have a MAF of 0.45 but a
+heterozygosity of 0.595, above the 0.5 a biallelic site can reach. Sites above 0.5 get
+further bins of the same width, up to 1.
+
+Every bin counts the same in the estimate however few sites it holds, so a bin above 0.5
+holding under 1% of the scored sites is merged into the bin below. This matters on a SNP
+callset: on ~60,000 SNPs from a Ugandan cohort about 150 sites lie above 0.5, the highest
+bin held one, and left in bins of their own they moved some samples' Fws by 0.1 and decided
+which fell below 0.95. Any cutoff from 0.3% to 2% gave the same scores there. Bins up to
+0.5 are never merged.
 
 That is why the input has to be unsplit. `bcftools norm -m-` keeps REF plus one ALT per
 split record and discards the other alleles' reads, and moimix reads only the first two
@@ -85,8 +97,8 @@ defaults, `--sample-col` and friends rename them):
 plasgenomicsutils calculate_fws --allele-table allele_data.tsv.gz --n-bins 0 --out fws.tsv
 ```
 
-Use `--n-bins 0`. Microhaplotype loci often have no allele above 50%, so the MAF bins over
-[0, 0.5] stop describing them; `--n-bins 0` regresses every locus's own `Hw` on its `Hs`
+Use `--n-bins 0`. Most microhaplotype loci can lie above the 0.5 that the main bins cover,
+and a panel has few loci per bin; `--n-bins 0` regresses every locus's own `Hw` on its `Hs`
 instead (`Fws = 1 − Σ Hs·Hw / Σ Hs²`). It is a different estimator from the binned one,
 so do not carry a threshold between the two on SNP data.
 

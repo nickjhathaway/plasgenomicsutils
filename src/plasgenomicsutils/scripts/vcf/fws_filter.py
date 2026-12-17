@@ -34,7 +34,7 @@ def get_parser_fws_filter() -> argparse.ArgumentParser:
                    help="Fws estimator (default: regression, matching moimix::getFws)")
     p.add_argument("--min-depth", type=int, default=0,
                    help="Ignore per-sample sites below this total depth (default: 0)")
-    p.add_argument("--n-bins", type=int, default=10, help="Number of MAF bins (default: 10)")
+    p.add_argument("--n-bins", type=int, default=10, help="Number of population-heterozygosity bins (default: 10)")
     p.add_argument("--min-alt-samples", type=int, default=0,
                    help="Ignore sites with fewer than this many alt-carrying samples")
     p.add_argument("--no-snps-only", dest="snps_only", action="store_false",

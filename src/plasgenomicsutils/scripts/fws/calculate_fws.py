@@ -66,9 +66,10 @@ def get_parser_calculate_fws() -> argparse.ArgumentParser:
                    help="--pop-freqs / --write-pop-freqs: frequency column (default: freq; "
                         "renormalised per locus, so counts work too)")
     p.add_argument("--n-bins", type=int, default=10,
-                   help="Number of MAF bins (default: 10, moimix). 0 = no binning: regress "
+                   help="Number of population-heterozygosity bins (default: 10, moimix). "
+                        "0 = no binning: regress "
                         "every site's own Hw on its Hs. Use 0 for --allele-table, where "
-                        "loci often have no allele above 50%% and the MAF bins do not fit.")
+                        "there are few loci per bin and many lie beyond the main bins.")
     p.add_argument("--min-alt-samples", type=int, default=0,
                    help="Keep only sites with the alt seen in >= this many samples "
                         "(default: 0; CNV gate uses 2)")
