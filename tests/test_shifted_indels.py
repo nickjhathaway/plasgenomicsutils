@@ -118,13 +118,79 @@ def test_records_that_share_no_pid_are_not_a_cluster(tmp_path, ref_fa):
 
 
 def _unphased_cluster(tmp_path, n_bad):
-    """A cluster where `n_bad` samples are heterozygous at two records with PGT missing on
-    one, so which alternate sits on which haplotype is unknown for them."""
+    """A cluster where `n_bad` samples cannot be laid out: heterozygous throughout, with PGT
+    missing on a SNP that sits inside the stretch the indel pair shifts. Both placements of
+    that SNP keep every haplotype reference-length, and they give different derived
+    genotypes (G4C on the shifted haplotype lands at position 5, on the other at 4), so the
+    phase really is unknown."""
+    recs = [(2, "A", ("AT",)), (4, "G", ("C",)), (6, "AT", ("A",))]
     good = [("0/1", "0|1")] * 3
     bad = [("0/1", "0|1"), ("0/1", None), ("0/1", "0|1")]
     samples = {"ok": good}
     samples.update({f"unphased{i}": bad for i in range(n_bad)})
-    return _vcf(tmp_path, CVIET, samples)
+    return _vcf(tmp_path, recs, samples)
+
+
+UNPHASED_SITES = [("2", "A", "AT"), ("4", "G", "C"), ("6", "AT", "A")]
+
+
+def test_an_unphased_indel_is_placed_by_the_length_it_must_cancel(tmp_path, ref_fa):
+    """PGT missing on the insertion. Put on the haplotype without the deletion, it would leave
+    one haplotype a base long and the other a base short, so only one placement is a
+    substitution block and the phase is not in doubt. This is 8078137579 and 8078138094 at
+    pfcrt 74-75 in the 373-sample IMMRSE callset, which kept CVIET as indels."""
+    het = [("0/1", "0|1")] * 3
+    bad = [("0/1", None), ("0/1", "0|1"), ("0/1", "0|1")]
+    v = _vcf(tmp_path, CVIET, {"ok": het, "a": bad, "b": bad})
+    out = str(tmp_path / "o.bcf")
+    counts = SI.resolve_shifted_indels(v, out, reference=ref_fa)
+    assert counts["resolved"] == 1 and counts["samples_unresolved"] == 0
+    assert counts["samples_phased_by_length"] == 2
+    assert _sites(out) == [("4", "G", "T"), ("5", "A", "G"), ("7", "T", "A"), ("9", "A", "C")]
+    for pos in (4, 5, 7, 9):
+        assert _gts(out, pos) == ["0|1", "0|1", "0|1"]
+
+
+def test_an_unphased_snp_outside_the_shift_is_written_unphased(tmp_path, ref_fa):
+    """PGT missing on K76T. It touches no base the indel pair moves, so either placement
+    gives the same genotype at every derived position: the sample keeps its call, but
+    written unphased, since which copy carries 76T is not known. This is 8078137687 and
+    8078137839 in the same callset."""
+    het = [("0/1", "0|1")] * 3
+    bad = [("0/1", "0|1"), ("0/1", "0|1"), ("0/1", None)]
+    v = _vcf(tmp_path, CVIET, {"ok": het, "a": bad, "b": bad})
+    out = str(tmp_path / "o.bcf")
+    counts = SI.resolve_shifted_indels(v, out, reference=ref_fa)
+    assert counts["resolved"] == 1 and counts["samples_unresolved"] == 0
+    assert counts["samples_phased_by_length"] == 0
+    for pos in (4, 5, 7, 9):
+        assert _gts(out, pos) == ["0|1", "0/1", "0/1"]
+
+
+def test_the_real_pfcrt_mix_is_rewritten_with_no_sample_lost(tmp_path, ref_fa):
+    """All four 373-sample patterns at once: four unphased samples used to cost the whole
+    cluster at the default bar of 1."""
+    het, hom = [("0/1", "0|1")] * 3, [("1/1", "1|1")] * 3
+    ins = [("0/1", None), ("0/1", "0|1"), ("0/1", "0|1")]
+    k76 = [("0/1", "0|1"), ("0/1", "0|1"), ("0/1", None)]
+    v = _vcf(tmp_path, CVIET, {"het": het, "hom": hom, "i1": ins, "i2": ins,
+                               "k1": k76, "k2": k76, "ref": [("0/0", None)] * 3})
+    out = str(tmp_path / "o.bcf")
+    counts = SI.resolve_shifted_indels(v, out, reference=ref_fa)
+    assert counts["resolved"] == 1 and counts["skipped_unresolved"] == 0
+    assert _gts(out, 5) == ["0|1", "1|1", "0|1", "0|1", "0/1", "0/1", "0|0"]
+
+
+def test_an_unphased_sample_with_no_balanced_placement_is_not_laid_out(tmp_path, ref_fa):
+    """Unphased, and no placement cancels: whatever this sample carries is not the block the
+    phased samples show, so it is not forced into it."""
+    recs = [(2, "A", ("AT",)), (6, "AT", ("A",)), (9, "A", ("AAT",))]
+    v = _vcf(tmp_path, recs, {"ok": [("0/1", "0|1"), ("0/1", "0|1"), ("0/0", None)],
+                              "odd": [("0/1", None), ("0/1", "0|1"), ("0/1", "0|1")]})
+    out = str(tmp_path / "o.bcf")
+    counts = SI.resolve_shifted_indels(v, out, reference=ref_fa)
+    assert counts["resolved"] == 1 and counts["samples_unresolved"] == 1
+    assert _gts(out, 4) == ["0|1", "./."]
 
 
 def test_one_unresolvable_sample_is_the_default_trade(tmp_path, ref_fa):
@@ -135,6 +201,7 @@ def test_one_unresolvable_sample_is_the_default_trade(tmp_path, ref_fa):
     counts = SI.resolve_shifted_indels(_unphased_cluster(tmp_path, 1), out, reference=ref_fa)
     assert counts["resolved"] == 1 and counts["samples_unresolved"] == 1
     assert _gts(out, 4) == ["0|1", "./."]
+    assert counts["samples_phased_by_length"] == 0
 
 
 def test_a_cluster_costing_more_than_the_bar_is_left_alone(tmp_path, ref_fa):
@@ -143,7 +210,7 @@ def test_a_cluster_costing_more_than_the_bar_is_left_alone(tmp_path, ref_fa):
     counts = SI.resolve_shifted_indels(_unphased_cluster(tmp_path, 2), out, reference=ref_fa)
     assert counts["resolved"] == 0
     assert counts["skipped_unresolved"] == 1 and counts["samples_kept_by_skipping"] == 2
-    assert _sites(out) == [("2", "A", "AT"), ("6", "AT", "A"), ("9", "A", "C")]
+    assert _sites(out) == UNPHASED_SITES
 
 
 def test_zero_never_writes_a_missing_genotype(tmp_path, ref_fa):
@@ -152,7 +219,7 @@ def test_zero_never_writes_a_missing_genotype(tmp_path, ref_fa):
     counts = SI.resolve_shifted_indels(_unphased_cluster(tmp_path, 1), out, reference=ref_fa,
                                        max_unresolved=0)
     assert counts["resolved"] == 0 and counts["samples_kept_by_skipping"] == 1
-    assert _sites(out) == [("2", "A", "AT"), ("6", "AT", "A"), ("9", "A", "C")]
+    assert _sites(out) == UNPHASED_SITES
 
 
 def test_a_sample_with_no_call_at_all_costs_nothing(tmp_path, ref_fa):

@@ -97,37 +97,88 @@ def _split_by_gap(idx, records, max_gap):
     return [g for g in out if len(g) > 1]
 
 
+#: Most heterozygous records without PGT whose placements are tried for one sample. Each
+#: doubles the work; real clusters have one or two.
+MAX_UNPHASED_HETS = 10
+
+
 def _haplotypes(sample_calls, recs, ref_seq, start):
     """A sample's two haplotype sequences over the cluster, or None if unresolvable.
 
-    ``sample_calls`` is ``[(gt, pgt)]`` per record. Homozygous calls need no phase; a
-    heterozygous call at more than one record needs PGT on every heterozygous record, or
-    which alt sits with which is unknown and the sample is set missing on the derived SNPs.
+    Returns ``(haps, phased, by_length)``. ``sample_calls`` is ``[(gt, pgt)]`` per record.
+    Homozygous calls need no phase, and neither does a lone heterozygous call. Heterozygous
+    calls with PGT are placed by it. One without PGT is placed by trying both haplotypes:
+
+    - a placement is kept only if both haplotypes come out reference-length, since the
+      cluster is a substitution block (an unphased insertion can sit only with the deletion
+      it cancels);
+    - if every kept placement gives the same pair of bases at every position, the derived
+      genotypes are known. The phase is known too if they all give the same two haplotypes
+      (``phased``); otherwise the genotypes are written unphased (an unphased SNP the indels
+      do not move: which copy carries it is unknown, but not whether the sample does);
+    - if the kept placements disagree anywhere, or none is kept, the sample is unresolvable.
+
+    ``by_length`` is True when the length rule was what fixed the placement.
     """
-    haps = [[], []]
-    cur = start
     n_het = sum(1 for gt, _ in sample_calls if gt and None not in gt and len(set(gt)) > 1)
+    fixed, free = [], []                     # per record: alleles, or None if to be tried
     for (gt, pgt), r in zip(sample_calls, recs):
         if gt is None or None in gt:
             return None
-        if r.pos < cur:                                  # overlapping records: give up
-            return None
-        gap = ref_seq[cur - start:r.pos - start]
         if len(set(gt)) == 1:
-            alleles = (gt[0], gt[0])
+            fixed.append((gt[0], gt[0]))
+        elif n_het == 1:
+            fixed.append(tuple(sorted(gt)))
+        elif pgt and "|" in pgt:
+            a, b = pgt.split("|")
+            fixed.append((int(a), int(b)))
         else:
-            if n_het > 1:
-                if not pgt or "|" not in pgt:
-                    return None
-                a, b = pgt.split("|")
-                alleles = (int(a), int(b))
-            else:
-                alleles = tuple(sorted(gt))
-        for h, al in enumerate(alleles):
-            haps[h].append(gap + r.alleles[al])
-        cur = r.pos + len(r.ref)
-    tail = ref_seq[cur - start:]
-    return ["".join(h) + tail for h in haps]
+            fixed.append(None)
+            free.append((len(fixed) - 1, tuple(sorted(gt))))
+    if len(free) > MAX_UNPHASED_HETS:
+        return None
+
+    def build(alleles_per_rec):
+        haps = [[], []]
+        cur = start
+        for alleles, r in zip(alleles_per_rec, recs):
+            if r.pos < cur:                              # overlapping records: give up
+                return None
+            gap = ref_seq[cur - start:r.pos - start]
+            for h, al in enumerate(alleles):
+                haps[h].append(gap + r.alleles[al])
+            cur = r.pos + len(r.ref)
+        tail = ref_seq[cur - start:]
+        return ["".join(h) + tail for h in haps]
+
+    if not free:
+        h = build(fixed)
+        return None if h is None else (h, True, False)
+
+    # With no phased het to anchor on, the first free record's orientation is arbitrary
+    # (swapping the two haplotypes changes nothing), so only the rest are flipped.
+    anchored = any(a is not None and a[0] != a[1] for a in fixed)
+    n_flip = len(free) if anchored else len(free) - 1
+    kept = []
+    for mask in range(1 << n_flip):
+        alleles = list(fixed)
+        for j, (i, (a, b)) in enumerate(free):
+            k = j if anchored else j - 1
+            flip = k >= 0 and (mask >> k) & 1
+            alleles[i] = (b, a) if flip else (a, b)
+        h = build(alleles)
+        if h is None:
+            return None
+        if all(len(x) == len(ref_seq) for x in h):
+            kept.append(h)
+    if not kept:
+        return None
+    columns = {tuple(tuple(sorted(c)) for c in zip(*h)) for h in kept}
+    if len(columns) > 1:
+        return None
+    phased = len({tuple(sorted(h)) for h in kept}) == 1
+    by_length = len(kept) < (1 << n_flip)
+    return kept[0], phased, by_length
 
 
 def _header_reference(vcf) -> str | None:
@@ -176,8 +227,10 @@ def resolve_shifted_indels(inp: str, out: str, *, reference: str | None = None,
     GATK's physical phasing guarantees only locally.
 
     ``max_unresolved`` is how many samples the rewrite may cost. A sample heterozygous at
-    two or more of a cluster's records with no ``PGT`` to phase them cannot be laid out, and
-    writing it missing would take a genotype from a sample that has reads there; a cluster
+    two or more of a cluster's records, with no ``PGT`` on some of them, is first placed by
+    the length rule in ``_haplotypes`` (an unphased insertion can only sit with the deletion
+    it cancels; an unphased SNP the indels do not move is written unphased). One that still
+    cannot be placed cannot be laid out, and writing it missing would take a genotype from a sample that has reads there; a cluster
     that would cost more than this many such samples is left exactly as it was, its records
     staying as indels. Only samples with a real call are counted -- one already no-call at
     the source records costs nothing.
@@ -197,7 +250,8 @@ def resolve_shifted_indels(inp: str, out: str, *, reference: str | None = None,
     vcf = pysam.VariantFile(inp)
     counts = dict(clusters=0, resolved=0, snps_written=0, records_removed=0,
                   skipped_net_indel=0, skipped_star=0, skipped_span=0, skipped_no_change=0,
-                  skipped_unresolved=0, samples_unresolved=0, samples_kept_by_skipping=0)
+                  skipped_unresolved=0, samples_unresolved=0, samples_kept_by_skipping=0,
+                  samples_phased_by_length=0)
     if "PID" not in vcf.header.formats:
         sh(f"bcftools view {q(inp)} -O{out_flag(out)} -o {q(out)}", tools=("bcftools",))
         say("NOTE: no FORMAT/PID in the header (not a GATK callset, or phasing was stripped); "
@@ -255,17 +309,21 @@ def _resolve(vcf, inp, out, ref_path, max_span, max_unresolved, counts):
                 chrom = recs[0].chrom
                 ref_seq = fa.fetch(chrom, start - 1, end - 1)
                 haps = {}
+                phased = {}
+                n_by_length = 0
                 net_indel = False
                 for s in samples:
                     calls = [(r.samples[s].get("GT"), r.samples[s].get("PGT")) for r in recs]
-                    h = _haplotypes(calls, recs, ref_seq, start)
-                    if h is None:
+                    res = _haplotypes(calls, recs, ref_seq, start)
+                    if res is None:
                         haps[s] = None
                         continue
+                    h, phased[s], by_length = res
                     if any(len(x) != len(ref_seq) for x in h):
                         net_indel = True
                         break
                     haps[s] = h
+                    n_by_length += by_length
                 if net_indel:
                     counts["skipped_net_indel"] += 1
                     continue
@@ -276,7 +334,8 @@ def _resolve(vcf, inp, out, ref_path, max_span, max_unresolved, counts):
                     counts["skipped_no_change"] += 1
                     continue
                 # A sample heterozygous at two or more of the cluster's records, with no
-                # PGT to say which alternate sits on which haplotype, cannot be laid out.
+                # PGT to say which alternate sits on which haplotype, and whose placement
+                # the length rule could not settle either, cannot be laid out.
                 # Writing it missing would take a genotype away from a sample that has
                 # reads there, so by default the whole cluster is left as it was: the
                 # records stay, as indels, exactly as if this step had not run. Raising
@@ -293,6 +352,7 @@ def _resolve(vcf, inp, out, ref_path, max_span, max_unresolved, counts):
                     continue
                 counts["resolved"] += 1
                 counts["samples_unresolved"] += len(lost)
+                counts["samples_phased_by_length"] += n_by_length
                 removed.update(idx)                       # placeholders included
                 src_positions = ",".join(str(r.pos) for r in recs)
                 for i in positions:
@@ -319,8 +379,10 @@ def _resolve(vcf, inp, out, ref_path, max_span, max_unresolved, counts):
                             call["GT"] = (None, None)
                             continue
                         g = tuple(0 if x[i] == ref_base else allele_index[x[i]] for x in h)
+                        if not phased[s]:
+                            g = tuple(sorted(g))
                         call["GT"] = g
-                        call.phased = True
+                        call.phased = phased[s]
                         ad = src.get("AD")
                         if ad is not None and ad[0] is not None:
                             alt_reads = sum(a or 0 for a in ad[1:])
@@ -365,5 +427,8 @@ def _resolve(vcf, inp, out, ref_path, max_span, max_unresolved, counts):
            f"({counts['samples_kept_by_skipping']:,} genotype(s) kept that way)"
            if counts["skipped_unresolved"] else "")
         + (f"; {counts['samples_unresolved']:,} sample(s) set missing for lack of phase"
-           if counts["samples_unresolved"] else ""))
+           if counts["samples_unresolved"] else "")
+        + (f"; {counts['samples_phased_by_length']:,} sample genotype(s) with no PGT placed by "
+           "the length the cluster must keep"
+           if counts["samples_phased_by_length"] else ""))
     return counts
