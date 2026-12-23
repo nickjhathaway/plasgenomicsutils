@@ -9,9 +9,10 @@ depths (AD). With ``k`` alleles at site ``i`` (REF plus every ALT):
   * population heterozygosity:       Hs_i = 1 - Σ_k P_ik²
   * within-sample allele fractions:  q_sik = ad_sik / Σ_k ad_sik
   * within-sample heterozygosity:    Hw_si = 1 - Σ_k q_sik²
-  * sites are binned by the population **minor-allele fraction** — the share of reads
-    not on the major allele, ``1 - max_k P_ik`` — into ``n_bins`` equal bins over
-    [0, 0.5]; per bin the mean Hw (per sample) and mean Hs are taken.
+  * sites are binned by **population heterozygosity**, on a scale that is the
+    minor-allele fraction at a biallelic site (:func:`_bin_key`), into ``n_bins`` equal
+    bins over [0, 0.5] plus extra bins above for sites more heterozygous than any
+    biallelic one; per bin the mean Hw (per sample) and mean Hs are taken.
 
 At a biallelic site these are exactly moimix's quantities (``1 - (p² + q²)`` and
 ``min(p, 1 - p)``); the multiallelic form is the same heterozygosity written for
@@ -35,11 +36,13 @@ with values from the other.
 
 Because heterozygosity is written for ``k`` alleles, a **microhaplotype** locus from an
 amplicon panel -- one record whose alleles are the haplotypes and whose depths are the
-per-haplotype read counts -- is just another multiallelic site. Such loci often have no
-allele above 50%, so ``1 - max(p)`` runs past the biallelic grid's top of 0.5; the grid
-extends upward in the same bin width to hold them, so they bin with sites of similar
-heterozygosity rather than being clipped in with the 0.45-0.5 biallelic ones. For a panel
-that is mostly such loci ``n_bins=0`` regresses per locus instead of per bin (see
+per-haplotype read counts -- is just another multiallelic site. Such loci often have
+``Hs`` above 0.5, which no biallelic site can reach; the grid extends upward in the same
+bin width to hold them, so they bin with sites of similar heterozygosity. Every bin counts
+the same however few sites it holds, so a bin above 0.5 is kept only if it has a fair share
+of the sites (:data:`MIN_BIN_FRAC`) and is otherwise merged into the one below: on a SNP
+callset a handful of multiallelic sites must not decide a sample's Fws. For a panel that is
+mostly such loci ``n_bins=0`` regresses per locus instead of per bin (see
 :func:`compute_fws`).
 
 Depths are read from a bcftools-query **AD table** (:func:`read_ad_table`), a **VCF/BCF**
@@ -58,6 +61,10 @@ from .reporting import detail, say
 
 #: How a record with more than one ALT is treated by the readers.
 MULTIALLELIC_MODES = ("collapse", "skip")
+
+#: Smallest share of the scored sites a bin above 0.5 may hold before it is merged into the
+#: bin below it. On real SNP callsets the biallelic bins each hold about 2% or more.
+MIN_BIN_FRAC = 0.01
 
 
 def _check_multiallelic(mode):
@@ -471,8 +478,49 @@ def write_pop_freqs(freqs, path, *, locus_col="locus", allele_col="allele", freq
 # --------------------------------------------------------------------------- #
 
 
+def _bin_key(Hs, maf, n_alleles):
+    """Where each site sits on the binning axis: its heterozygosity, on the MAF scale.
+
+    A biallelic site's key is its minor-allele fraction, so moimix's grid applies to it
+    unchanged. A site with more alleles gets the MAF a biallelic site of the same ``Hs``
+    would have, ``(1 - sqrt(1 - 2 Hs)) / 2``. Beyond ``Hs = 0.5`` there is no such site and
+    the key is ``Hs`` itself, which joins on without a step.
+
+    ``1 - max(p)`` is not a substitute: frequencies 0.55 / 0.25 / 0.20 give 0.45, level
+    with biallelic sites of ``Hs`` 0.495, when the site's own ``Hs`` is 0.595.
+    """
+    with np.errstate(invalid="ignore"):
+        equivalent = (1.0 - np.sqrt(np.clip(1.0 - 2.0 * Hs, 0.0, None))) / 2.0
+        key = np.where(Hs > 0.5, Hs, equivalent)
+    return np.where(n_alleles <= 2, maf, key)
+
+
+def _assign_bins(key, site_ok, n_bins, min_bin_frac, *, close_top=False):
+    """Bin index per site: ``n_bins`` equal bins over [0, 0.5], then more of the same width.
+
+    Bins are closed below and open above (R's ``findInterval``, as moimix has it), so a key
+    of exactly 0.5 falls above the grid; ``close_top`` puts a key on the last edge in the
+    last bin instead. Working down from the top, a bin above 0.5 holding less than
+    ``min_bin_frac`` of the usable sites is merged into the one below. Bins within [0, 0.5]
+    are never merged.
+    """
+    width = 0.5 / n_bins
+    top = np.nanmax(key) if np.isfinite(key).any() else 0.5
+    n_extra = int(np.ceil(max(0.0, top - 0.5) / width - 1e-9))
+    edges = np.linspace(0, 0.5 + n_extra * width, n_bins + n_extra + 1)
+    idx = np.searchsorted(edges, key, side="right") - 1
+    if close_top:
+        idx = np.minimum(idx, n_bins + n_extra - 1)
+    need = min_bin_frac * int(site_ok.sum())
+    for b in range(n_bins + n_extra, n_bins - 1, -1):
+        here = idx == b
+        if (here & site_ok).sum() < need:
+            idx[here] = b - 1
+    return idx
+
+
 def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins=10,
-                min_alt_samples=0, pop_freqs=None):
+                min_alt_samples=0, pop_freqs=None, min_bin_frac=MIN_BIN_FRAC):
     """Compute per-sample Fws from an :class:`AlleleDepths`.
 
     ``compute_fws(ref, alt, ...)`` with two ``[n_sites, n_samples]`` biallelic depth
@@ -496,11 +544,13 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
     the alleles listed for a site, so an allele seen here but absent there counts as
     frequency 0 and one listed there but unseen here still contributes to ``Hs``.
 
-    ``n_bins=0`` skips the MAF binning and works per site: the regression becomes the
+    ``min_bin_frac`` is the share of the scored sites a bin above 0.5 needs to stand on its
+    own rather than be merged into the bin below (see :func:`_assign_bins`); 0 never merges.
+
+    ``n_bins=0`` skips the binning and works per site: the regression becomes the
     through-origin slope of every usable site's ``Hw`` on its ``Hs``
     (``Fws = 1 - Σ Hs·Hw / Σ Hs²``), the ratio ``1 - Σ Hw / Σ Hs``. Use it for
-    microhaplotype loci, where the major allele is often below 50% and the bins over
-    [0, 0.5] stop describing the sites. It is a different estimator from the binned one
+    microhaplotype loci, which often lie beyond the bins over [0, 0.5]. It is a different estimator from the binned one
     (every site is weighted by its own Hs², rather than each bin by its mean), so on a SNP
     callset the two can differ by a tenth; do not carry a threshold from one to the other.
     """
@@ -520,6 +570,7 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
             raise ValueError("pop_freqs needs depths with site ids (a reader built them)")
         Hs = np.full(depths.n_sites, np.nan)
         maf = np.full(depths.n_sites, np.nan)
+        n_alleles = np.zeros(depths.n_sites, dtype=int)
         for i, site in enumerate(depths.sites):
             f = pop_freqs.get(site)
             if not f:
@@ -528,6 +579,7 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
             v = v / v.sum()
             Hs[i] = 1.0 - float((v * v).sum())
             maf[i] = 1.0 - float(v.max())
+            n_alleles[i] = int((v > 0).sum())
         compute_fws.last_pop_freq_misses = int(np.isnan(maf).sum())
     else:
         # population: allele frequencies over the cohort's pooled reads
@@ -537,6 +589,7 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
             # minor-allele fraction as a ratio of counts (moimix: min(coverage / sum(coverage)))
             maf = np.where(tot_dp > 0, (tot_dp - depths.pop.max(axis=1)) / tot_dp, np.nan)
         Hs = 1.0 - (freq * freq).sum(axis=1)
+        n_alleles = (depths.pop > 0).sum(axis=1)
         compute_fws.last_pop_freq_misses = 0
     alt_present = (depths.nonref > 0).sum(axis=1)
     # within-sample: Hw = 1 - Σ_k q_k² = 1 - Σ_k ad_k² / depth²
@@ -566,28 +619,16 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
         n_info[~ok] = 0
         return fws, n_info
 
-    # Bins of width 0.5 / n_bins over [0, 0.5] -- moimix's grid, built for a biallelic
-    # site whose minor-allele fraction cannot exceed 0.5. A site with k alleles has
-    # `maf = 1 - max(p)` up to 1 - 1/k, and used to fall off the top of that grid: the
-    # regression estimator gave every such site one shared overflow bin (findInterval's
-    # n_bins + 1), the ratio estimator clipped them into the 0.45-0.5 bin beside biallelic
-    # sites of half their heterozygosity. Neither is a bin of *similar* sites, which is what
-    # the binning is for. So keep the biallelic grid exactly as it was -- nothing biallelic
-    # moves -- and extend it upward in the same width as far as the data reach.
-    width = 0.5 / n_bins
-    maf_top = np.nanmax(maf) if np.isfinite(maf).any() else 0.5
-    n_extra = int(np.ceil(max(0.0, maf_top - 0.5) / width - 1e-9)) if maf_top > 0.5 else 0
-    edges = np.linspace(0, 0.5 + n_extra * width, n_bins + n_extra + 1)
-    n_bins_eff = n_bins + n_extra
+    key = _bin_key(Hs, maf, n_alleles)
 
     if estimator == "regression":
-        # moimix::getFws — 10 MAF bins via findInterval, global per-bin population-het
+        # moimix::getFws — 10 bins via findInterval, global per-bin population-het
         # means, Fws = 1 - slope of a through-origin regression of the per-sample binned
         # het means on those population means.
         site_ok = np.isfinite(maf) & (alt_present >= min_alt_samples)
         if not site_ok.any():
             return fws, n_info
-        bin_idx = np.searchsorted(edges, maf, side="right")  # findInterval: 1..n_bins+1
+        bin_idx = _assign_bins(key, site_ok, n_bins, min_bin_frac)
         bins = np.unique(bin_idx[site_ok])
         xbar = {}
         for b in bins:
@@ -619,13 +660,13 @@ def compute_fws(depths, alt=None, *, estimator="regression", min_depth=0, n_bins
         # Fws = 1 - Σ_bins mean(Hw) / Σ_bins mean(Hs), over polymorphic sites, with
         # per-sample bin means.
         site_ok = (Hs > 0) & (alt_present >= min_alt_samples) & np.isfinite(maf)
-        bin_idx = np.clip(np.digitize(maf, edges[1:-1]), 0, n_bins_eff - 1)
+        bin_idx = _assign_bins(key, site_ok, n_bins, min_bin_frac, close_top=True)
         for s in range(n_samples):
             usable = site_ok & (depth[:, s] >= min_depth)
             if not usable.any():
                 continue
             sum_hw = sum_hs = 0.0
-            for b in range(n_bins_eff):
+            for b in np.unique(bin_idx[site_ok]):
                 sel = usable & (bin_idx == b)
                 if sel.any():
                     sum_hw += np.nanmean(Hw[sel, s])

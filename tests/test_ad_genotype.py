@@ -92,3 +92,22 @@ def test_restricted_call_ranks_by_depth_not_index():
 def test_restricted_call_goes_missing_when_nothing_named_has_reads():
     assert regenotype_from_ad([0, 0, 50], het_min_af=0.2, called_alleles=(0, 1)) is None
     assert regenotype_from_ad([0, 0, 0], het_min_af=0.2, called_alleles=(0, 1)) is None
+
+
+def test_per_allele_thresholds_match_the_scalar_rule_when_equal():
+    rng = np.random.default_rng(3)
+    for k in (1, 2, 3, 5):
+        ad = rng.integers(0, 12, size=(300, k))
+        for t in (0.1, 0.2):
+            for got, want in zip(regenotype_matrix(ad, [t] * k), regenotype_matrix(ad, t)):
+                assert (got == want).all()
+
+
+def test_matrix_matches_scalar_with_per_allele_thresholds():
+    rng = np.random.default_rng(4)
+    ad = rng.integers(0, 12, size=(500, 4))
+    th = [0.1, 0.1, 0.2, 0.3]
+    ga, gb = regenotype_matrix(ad, th)
+    for i, row in enumerate(ad):
+        want = regenotype_from_ad([int(x) for x in row], th) or (-1, -1)
+        assert (ga[i], gb[i]) == want

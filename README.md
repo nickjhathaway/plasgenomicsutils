@@ -5,7 +5,7 @@
 [![tests](https://github.com/nickjhathaway/plasgenomicsutils/actions/workflows/tests.yml/badge.svg)](https://github.com/nickjhathaway/plasgenomicsutils/actions/workflows/tests.yml)
 <!-- badges: end -->
 
-> **Version 0.4.0** — early development; APIs, defaults, and outputs may change
+> **Version 0.4.1** — early development; APIs, defaults, and outputs may change
 > between versions.
 
 A collection of utilities for **post processing Plasmodium genomics data** —
@@ -182,8 +182,11 @@ to `--bed` (or the config `params.bed`) to use your own.
 
 `filter_ad_regenotype` and `harmonize_bcf` re-genotype haploid calls
 conservatively: alleles are ranked by depth and a heterozygote is called only
-when the minor allele's within-sample frequency is ≥ `--het-min-af` (default
-0.2), otherwise the sample is homozygous for the major allele.
+when the minor allele's within-sample frequency is ≥ `--het-min-af` (default 0.1
+for `filter_ad_regenotype`, 0.2 for `harmonize_bcf`), otherwise the sample is
+homozygous for the major allele. `filter_ad_regenotype` holds a heterozygote naming
+an indel or `*` to `--het-min-af-indel` (default 0.2), so a low-level indel in a few
+samples does not cost a good SNP locus.
 
 By default the genotype is re-derived from the cleaned AD alone, because a
 callset's `GT` can disagree with its own read counts and likelihoods. A case seen
@@ -303,7 +306,7 @@ The default `--estimator regression` reproduces `moimix::getFws` to full float
 precision (validated against moimix on public pf7 data — see
 [docs/fws_moimix_reconciliation.md](docs/fws_moimix_reconciliation.md)): Fws = 1 − β,
 β the slope of a through-origin regression of per-sample on population heterozygosity
-across 10 MAF bins. `--estimator ratio` is a simpler summed-binned-mean estimator
+across 10 heterozygosity bins. `--estimator ratio` is a simpler summed-binned-mean estimator
 (`1 − Σ mean(Hw)/Σ mean(Hs)`) — the two are not interchangeable, so don't mix a
 threshold tuned on one with the other's values. moimix parity uses the defaults
 (`--min-depth 0 --min-alt-samples 0`).
@@ -318,7 +321,7 @@ first two `AD` columns) it looks homozygous at both split records. `--multiallel
 drops such records instead — see [docs/fws.md](docs/fws.md). The same estimator scores
 **microhaplotypes**: `--allele-table` reads a long-format amplicon allele table (one row
 per sample, locus and allele) with each locus as one multiallelic site; pair it with
-`--n-bins 0`, which regresses per locus rather than per MAF bin.
+`--n-bins 0`, which regresses per locus rather than per bin.
 
 By default the population allele frequencies are the input's own pooled read fractions.
 `--pop-freqs` uses supplied ones instead — a `locus`, `allele`, `freq` TSV — so a small
